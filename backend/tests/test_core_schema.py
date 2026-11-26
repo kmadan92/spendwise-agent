@@ -1,0 +1,291 @@
+from datetime import date
+from decimal import Decimal
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from uuid import UUID, uuid4
+
+from dotenv import load_dotenv
+from sqlalchemy import Connection, Engine, create_engine, inspect, pool, text
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import DBAPIError
+
+
+BACKEND = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(
+    os.environ.get("RUN_DATABASE_TESTS") == "1",
+    "Set RUN_DATABASE_TESTS=1 to test in a disposable local PostgreSQL database.",
+)
+class CoreSchemaTests(unittest.TestCase):
+    engine: Engine
+    test_url: URL
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        load_dotenv(BACKEND / ".env", override=False)
+        database_url = os.environ.get("DATABASE_URL")
+        if not database_url:
+            raise RuntimeError("Set DATABASE_URL in the environment or backend\\.env.")
+        url = make_url(database_url)
+        if url.drivername not in ("postgresql", "postgresql+psycopg"):
+            raise ValueError("Database tests require a PostgreSQL URL.")
+        if url.host not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("Database tests require a localhost PostgreSQL server.")
+        url = url.set(drivername="postgresql+psycopg")
+        admin = create_engine(
+            url,
+            isolation_level="AUTOCOMMIT",
+            poolclass=pool.NullPool,
+            connect_args={"connect_timeout": 10},
+        )
+        cls.addClassCleanup(admin.dispose)
+        database_name = f"spendwise_test_{uuid4().hex}"
+        with admin.connect() as connection:
+            connection.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
+        print(f"\nCreated disposable database: {database_name}", flush=True)
+
+        def drop_test_database() -> None:
+            with admin.connect() as connection:
+                connection.exec_driver_sql(f'DROP DATABASE "{database_name}"')
+            print(f"Dropped disposable database: {database_name}", flush=True)
+
+        cls.addClassCleanup(drop_test_database)
+        cls.test_url = url.set(database=database_name)
+        cls.engine = create_engine(
+            cls.test_url, poolclass=pool.NullPool, connect_args={"connect_timeout": 10}
+        )
+        cls.addClassCleanup(cls.engine.dispose)
+
+    def migrate(self, direction: str, revision: str) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "alembic",
+                "-c",
+                str(BACKEND / "alembic.ini"),
+                direction,
+                revision,
+            ],
+            env={
+                **os.environ,
+                "DATABASE_URL": self.test_url.render_as_string(hide_password=False),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def create_user(self, connection: Connection) -> UUID:
+        return connection.execute(
+            text(
+                "INSERT INTO users (email, name, provider) "
+                "VALUES (:email, 'Test User', 'test') RETURNING id"
+            ),
+            {"email": f"{uuid4().hex}@example.test"},
+        ).scalar_one()
+
+    def create_expense(
+        self, connection: Connection, user_id: UUID, key: str | None = None
+    ) -> UUID:
+        return connection.execute(
+            text(
+                "INSERT INTO expenses "
+                "(user_id, amount, category, date, idempotency_key) "
+                "VALUES (:user_id, 12.34, 'Food', DATE '2026-01-01', :key) RETURNING id"
+            ),
+            {"user_id": user_id, "key": key},
+        ).scalar_one()
+
+    def assert_rejected(
+        self,
+        connection: Connection,
+        statement: str,
+        parameters: dict[str, object],
+        sqlstate: str,
+    ) -> None:
+        with self.assertRaises(DBAPIError) as raised:
+            with connection.begin_nested():
+                connection.execute(text(statement), parameters)
+        self.assertEqual(getattr(raised.exception.orig, "sqlstate", None), sqlstate)
+
+    def test_00_upgrade_downgrade_and_reupgrade(self) -> None:
+        self.migrate("upgrade", "head")
+        self.migrate("upgrade", "head")
+        with self.engine.connect() as connection:
+            self.assertEqual(
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(),
+                "0001",
+            )
+            self.assertTrue({"users", "expenses"} <= set(inspect(connection).get_table_names()))
+            indexes = inspect(connection).get_indexes("expenses")
+            self.assertTrue(
+                any(index["column_names"] == ["user_id"] for index in indexes)
+            )
+        self.migrate("downgrade", "base")
+        with self.engine.connect() as connection:
+            self.assertFalse({"users", "expenses"} & set(inspect(connection).get_table_names()))
+            self.assertFalse(
+                connection.execute(
+                    text("SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'expense_category')")
+                ).scalar_one()
+            )
+            self.assertIsNone(
+                connection.execute(
+                    text("SELECT to_regprocedure('set_expense_updated_at()')")
+                ).scalar_one()
+            )
+            self.assertEqual(
+                connection.execute(text("SELECT count(*) FROM alembic_version")).scalar_one(),
+                0,
+            )
+        self.migrate("upgrade", "head")
+
+    def test_defaults_and_exact_amount(self) -> None:
+        with self.engine.begin() as connection:
+            user_id = self.create_user(connection)
+            expense_id = self.create_expense(connection, user_id)
+            self.assertEqual(user_id.version, 4)
+            self.assertEqual(expense_id.version, 4)
+            expense = connection.execute(
+                text("SELECT * FROM expenses WHERE id = :id"), {"id": expense_id}
+            ).mappings().one()
+            self.assertEqual(expense["amount"], Decimal("12.34"))
+            self.assertEqual(expense["date"], date(2026, 1, 1))
+            self.assertIsNone(expense["description"])
+            self.assertIsNone(expense["idempotency_key"])
+            self.assertIsNotNone(expense["created_at"].tzinfo)
+            self.assertEqual(expense["created_at"], expense["updated_at"])
+            self.assertIsNotNone(
+                connection.execute(
+                    text("SELECT created_at FROM users WHERE id = :id"), {"id": user_id}
+                ).scalar_one().tzinfo
+            )
+
+    def test_idempotency_is_per_user_and_nullable(self) -> None:
+        with self.engine.begin() as connection:
+            user_id = self.create_user(connection)
+            other_user = self.create_user(connection)
+            self.create_expense(connection, user_id, "request-1")
+            self.assert_rejected(
+                connection,
+                "INSERT INTO expenses (user_id, amount, category, date, idempotency_key) "
+                "VALUES (:user_id, 20, 'Food', CURRENT_DATE, 'request-1')",
+                {"user_id": user_id},
+                "23505",
+            )
+            self.create_expense(connection, other_user, "request-1")
+            self.create_expense(connection, user_id)
+            self.create_expense(connection, user_id)
+            self.assertEqual(
+                connection.execute(
+                    text("SELECT count(*) FROM expenses WHERE user_id = :id"),
+                    {"id": user_id},
+                ).scalar_one(),
+                3,
+            )
+
+    def test_primary_keys_email_and_owner_rules(self) -> None:
+        with self.engine.begin() as connection:
+            user_id = self.create_user(connection)
+            expense_id = self.create_expense(connection, user_id)
+            cases = [
+                (
+                    "INSERT INTO users (id, email, name, provider) "
+                    "VALUES (:id, :email, 'Test User', 'test')",
+                    {"id": user_id, "email": f"{uuid4().hex}@example.test"},
+                    "23505",
+                ),
+                (
+                    "INSERT INTO users (email, name, provider) "
+                    "SELECT email, name, provider FROM users WHERE id = :id",
+                    {"id": user_id},
+                    "23505",
+                ),
+                ("INSERT INTO expenses SELECT * FROM expenses WHERE id = :id", {"id": expense_id}, "23505"),
+                ("UPDATE expenses SET user_id = :owner WHERE id = :id", {"owner": uuid4(), "id": expense_id}, "23503"),
+                ("DELETE FROM users WHERE id = :id", {"id": user_id}, "23503"),
+            ]
+            for statement, parameters, sqlstate in cases:
+                with self.subTest(statement=statement):
+                    self.assert_rejected(connection, statement, parameters, sqlstate)
+
+    def test_required_fields_amount_and_categories(self) -> None:
+        with self.engine.begin() as connection:
+            user_id = self.create_user(connection)
+            expense_id = self.create_expense(connection, user_id)
+            for table, row_id, columns in [
+                ("users", user_id, ("id", "email", "name", "provider", "created_at")),
+                (
+                    "expenses",
+                    expense_id,
+                    ("id", "user_id", "amount", "category", "date", "created_at"),
+                ),
+            ]:
+                for column in columns:
+                    with self.subTest(table=table, column=column):
+                        self.assert_rejected(
+                            connection,
+                            f"UPDATE {table} SET {column} = NULL WHERE id = :id",
+                            {"id": row_id},
+                            "23502",
+                        )
+            for amount in (Decimal("0"), Decimal("-1")):
+                with self.subTest(amount=amount):
+                    self.assert_rejected(
+                        connection,
+                        "UPDATE expenses SET amount = :amount WHERE id = :id",
+                        {"amount": amount, "id": expense_id},
+                        "23514",
+                    )
+            self.assert_rejected(
+                connection,
+                "UPDATE expenses SET amount = 10000000000 WHERE id = :id",
+                {"id": expense_id},
+                "22003",
+            )
+            for category in ("Food", "Groceries", "Entertainment", "Travel", "Rent", "Fees", "Others"):
+                with self.subTest(category=category):
+                    actual = connection.execute(
+                        text("UPDATE expenses SET category = :category WHERE id = :id RETURNING category"),
+                        {"category": category, "id": expense_id},
+                    ).scalar_one()
+                    self.assertEqual(actual, category)
+            self.assert_rejected(
+                connection,
+                "UPDATE expenses SET category = 'Invalid' WHERE id = :id",
+                {"id": expense_id},
+                "22P02",
+            )
+
+    def test_updated_at_advances_within_transaction(self) -> None:
+        with self.engine.begin() as connection:
+            user_id = self.create_user(connection)
+            expense_id = self.create_expense(connection, user_id)
+            original = connection.execute(
+                text("SELECT created_at, updated_at FROM expenses WHERE id = :id"),
+                {"id": expense_id},
+            ).one()
+            previous = original.updated_at
+            for assignment in (
+                "description = 'Edited'",
+                "description = description",
+                "updated_at = NULL",
+            ):
+                connection.execute(text("SELECT pg_sleep(0.01)"))
+                updated = connection.execute(
+                    text(
+                        f"UPDATE expenses SET {assignment} WHERE id = :id "
+                        "RETURNING created_at, updated_at"
+                    ),
+                    {"id": expense_id},
+                ).one()
+                self.assertEqual(updated.created_at, original.created_at)
+                self.assertGreater(updated.updated_at, previous)
+                previous = updated.updated_at
