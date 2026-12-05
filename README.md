@@ -15,7 +15,7 @@ frontend/  Next.js application
 ### Prerequisites
 
 - Node.js and npm
-- Python
+- Python 3.11 or newer
 - Docker Desktop with Docker Compose
 
 ### Configure environment
@@ -106,7 +106,8 @@ python -m venv backend\.venv
 
 The first command creates an isolated Python environment; the second installs
 Alembic (schema migrations), SQLAlchemy (database tooling), Psycopg 3 (the
-PostgreSQL driver), and python-dotenv (local environment configuration).
+PostgreSQL driver), python-dotenv (local environment configuration), FastAPI
+(the API framework), Uvicorn (the server), and HTTPX (API testing).
 Using the environment's Python executable directly avoids needing to activate
 it in each terminal.
 
@@ -194,5 +195,69 @@ not migrate or insert records into the configured application database.
 If the process is forcibly terminated, cleanup may not run; the printed
 test database name identifies the exact database to clean up manually.
 
-The frontend and backend application services remain scaffolding; their
-application start commands will be added with the service implementation.
+### Run the async backend (EXP 5)
+
+With PostgreSQL running and `backend\.env` configured, run from the repository
+root:
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m backend.app
+```
+
+`-m backend.app` runs the backend's startup entry point. It starts Uvicorn at
+`http://127.0.0.1:8000`. On Windows it selects a Selector event loop, which
+Psycopg's async connections require; the default Proactor loop is incompatible.
+This local runner does not enable auto-reload: stop it with `Ctrl+C` and rerun
+after code changes.
+
+In another terminal, check connectivity and the API schema:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+Invoke-RestMethod http://127.0.0.1:8000/openapi.json
+```
+
+The first command calls the public health endpoint, which awaits a PostgreSQL
+`SELECT 1`. A successful response is HTTP `200` with:
+
+```json
+{"status":"ok","database":"ok"}
+```
+
+Database connection, query, or timeout failures return HTTP `503` with
+`{"detail":"Database unavailable."}` and log the failure category without
+connection details. `Invoke-RestMethod` reports non-success HTTP responses as
+errors. Missing or unsupported `DATABASE_URL` configuration prevents startup.
+The health endpoint checks connectivity, not migration status or user data.
+It works without any users and does not change the database.
+
+The second command retrieves the OpenAPI schema. Open
+`http://127.0.0.1:8000/docs` in a browser for interactive Swagger documentation,
+including a **Try it out** button for `/health`. These endpoints need no login.
+
+The application creates one SQLAlchemy async engine per server process at
+startup. Its pool retains up to five connections and allows five additional
+connections during bursts, with a five-second pool wait and connection timeout.
+Connections are checked before reuse. SQL statements have a ten-second server
+timeout; the health query also has a ten-second async deadline. Pool limits are
+per process, so account for all workers and replicas when deploying.
+
+`get_session` provides a separate async session per request and closes it after
+use. Future write routes must explicitly commit successful transactions;
+this dependency does not auto-commit. Application shutdown disposes of the pool.
+Alembic remains synchronous because migrations run separately from requests.
+Starting the API does not apply migrations.
+
+`get_current_user` is a centralized authentication placeholder returning HTTP
+`401` whenever used. It does not accept unverified identity headers, configure a
+development user, or create seed data. It is not attached to public health/docs
+endpoints. Future protected routes should depend on it and scope queries by its
+verified user UUID once real authentication is implemented. No expense routes
+are included in EXP 5.
+
+The unittest command above also runs API tests without a database connection.
+These tests cover awaited database checks, unavailable responses, public docs,
+authentication rejection, per-request session cleanup, and pool disposal.
+Database integration tests remain opt-in.
+
+The frontend application start command will be added with its implementation.

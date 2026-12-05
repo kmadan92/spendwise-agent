@@ -1,26 +1,15 @@
 from logging.config import fileConfig
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
 from sqlalchemy import create_engine, pool
-from sqlalchemy.engine import make_url
 from alembic import context
+
+from app.config import get_database_url
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
-database_url = os.environ.get("DATABASE_URL")
-if not database_url or not database_url.strip():
-    raise RuntimeError("Set DATABASE_URL in the environment or backend\\.env.")
-
-url = make_url(database_url)
-if url.drivername not in ("postgresql", "postgresql+psycopg"):
-    raise ValueError("DATABASE_URL must use postgresql:// or postgresql+psycopg://.")
-url = url.set(drivername="postgresql+psycopg")
+url = get_database_url()
 
 
 def run_migrations_offline() -> None:
