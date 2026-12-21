@@ -1,5 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import date
+from decimal import Decimal
 import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +18,8 @@ from backend.app.main import create_app
 
 
 class AppTests(unittest.TestCase):
+    test_user_id = UUID("00000000-0000-0000-0000-000000000001")
+
     def setUp(self) -> None:
         self.environment = patch.dict(
             os.environ,
@@ -36,6 +40,103 @@ class AppTests(unittest.TestCase):
         return TestClient(
             self.app, backend_options={"loop_factory": asyncio.SelectorEventLoop}
         )
+
+    def authorize_test_user(self) -> None:
+        async def current_user() -> UUID:
+            return self.test_user_id
+
+        self.app.dependency_overrides[get_current_user] = current_user
+
+    def test_create_expense_returns_created_record(self) -> None:
+        self.authorize_test_user()
+        self.session.execute.return_value.mappings.return_value.one_or_none.return_value = {
+            "id": UUID("00000000-0000-0000-0000-000000000002"),
+            "amount": Decimal("12.34"),
+            "category": "Food",
+            "description": "Lunch",
+            "date": date(2026, 12, 20),
+        }
+
+        with self.client() as client:
+            response = client.post(
+                "/expenses",
+                json={
+                    "amount": "12.34",
+                    "category": "Food",
+                    "description": "Lunch",
+                    "date": "2026-12-20",
+                },
+                headers={"Idempotency-Key": "expense-1"},
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["id"], "00000000-0000-0000-0000-000000000002")
+        self.assertEqual(response.json()["amount"], "12.34")
+        self.assertEqual(response.json()["category"], "Food")
+        self.assertEqual(response.json()["description"], "Lunch")
+        self.assertEqual(response.json()["date"], "2026-12-20")
+        self.session.commit.assert_awaited_once()
+
+    def test_repeating_idempotency_key_returns_existing_record(self) -> None:
+        self.authorize_test_user()
+        existing_expense = {
+            "id": UUID("00000000-0000-0000-0000-000000000002"),
+            "amount": Decimal("12.34"),
+            "category": "Food",
+            "description": "Lunch",
+            "date": date(2026, 12, 20),
+        }
+        inserted = MagicMock()
+        inserted.mappings.return_value.one_or_none.return_value = None
+        existing = MagicMock()
+        existing.mappings.return_value.one_or_none.return_value = existing_expense
+        self.session.execute.side_effect = [inserted, existing]
+
+        with self.client() as client:
+            response = client.post(
+                "/expenses",
+                json={
+                    "amount": "99.99",
+                    "category": "Travel",
+                    "date": "2026-12-21",
+                },
+                headers={"Idempotency-Key": "expense-1"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["id"], "00000000-0000-0000-0000-000000000002")
+        self.assertEqual(response.json()["amount"], "12.34")
+        self.session.commit.assert_not_awaited()
+        self.assertEqual(self.session.execute.await_count, 2)
+
+    def test_create_expense_rejects_invalid_fields(self) -> None:
+        self.authorize_test_user()
+        invalid_payloads = [
+            {"amount": "0", "category": "Food", "date": "2026-12-20"},
+            {"amount": "12.345", "category": "Food", "date": "2026-12-20"},
+            {"amount": "12.34", "category": "Unknown", "date": "2026-12-20"},
+            {"amount": "12.34", "category": "Food", "date": "not-a-date"},
+            {"amount": "12.34", "category": "Food", "description": [], "date": "2026-12-20"},
+            {"category": "Food", "date": "2026-12-20"},
+        ]
+
+        with self.client() as client:
+            for payload in invalid_payloads:
+                with self.subTest(payload=payload):
+                    response = client.post("/expenses", json=payload)
+                    self.assertEqual(response.status_code, 422)
+
+        self.session.execute.assert_not_awaited()
+
+    def test_create_expense_requires_authentication(self) -> None:
+        with self.client() as client:
+            response = client.post(
+                "/expenses",
+                json={"amount": "12.34", "category": "Food", "date": "2026-12-20"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+        self.session.execute.assert_not_awaited()
 
     def test_health_awaits_database_without_authentication(self) -> None:
         with self.client() as client:

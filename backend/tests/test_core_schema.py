@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from decimal import Decimal
 import os
@@ -5,12 +6,17 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
+from fastapi.testclient import TestClient
 from sqlalchemy import Connection, Engine, create_engine, inspect, pool, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import DBAPIError
+
+from backend.app.dependencies import get_current_user
+from backend.app.main import create_app
 
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -189,6 +195,66 @@ class CoreSchemaTests(unittest.TestCase):
                     {"id": user_id},
                 ).scalar_one(),
                 3,
+            )
+
+    def test_expense_route_persists_and_replays_idempotency_key(self) -> None:
+        with self.engine.begin() as connection:
+            first_user_id = self.create_user(connection)
+            second_user_id = self.create_user(connection)
+
+        current_user_id = first_user_id
+
+        async def authenticated_user() -> UUID:
+            return current_user_id
+
+        app = create_app()
+        app.dependency_overrides[get_current_user] = authenticated_user
+        database_url = self.test_url.render_as_string(hide_password=False)
+        with patch.dict(os.environ, {"DATABASE_URL": database_url}):
+            with TestClient(
+                app, backend_options={"loop_factory": asyncio.SelectorEventLoop}
+            ) as client:
+                created = client.post(
+                    "/expenses",
+                    json={
+                        "amount": "12.34",
+                        "category": "Food",
+                        "description": "Lunch",
+                        "date": "2026-12-20",
+                    },
+                    headers={"Idempotency-Key": "request-1"},
+                )
+                replayed = client.post(
+                    "/expenses",
+                    json={
+                        "amount": "99.99",
+                        "category": "Travel",
+                        "date": "2026-12-21",
+                    },
+                    headers={"Idempotency-Key": "request-1"},
+                )
+                current_user_id = second_user_id
+                other_users_expense = client.post(
+                    "/expenses",
+                    json={"amount": "7.00", "category": "Food", "date": "2026-12-20"},
+                    headers={"Idempotency-Key": "request-1"},
+                )
+
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(replayed.status_code, 200)
+        self.assertEqual(replayed.json(), created.json())
+        self.assertEqual(other_users_expense.status_code, 201)
+        self.assertNotEqual(other_users_expense.json()["id"], created.json()["id"])
+        with self.engine.connect() as connection:
+            self.assertEqual(
+                connection.execute(
+                    text(
+                        "SELECT count(*) FROM expenses "
+                        "WHERE user_id = :user_id AND idempotency_key = 'request-1'"
+                    ),
+                    {"user_id": first_user_id},
+                ).scalar_one(),
+                1,
             )
 
     def test_primary_keys_email_and_owner_rules(self) -> None:

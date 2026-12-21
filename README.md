@@ -151,7 +151,7 @@ explicitly; ORM metadata and `--autogenerate` are not configured yet.
   `TIMESTAMPTZ` and default to `CURRENT_TIMESTAMP`.
 - A partial unique index prevents duplicate non-null idempotency keys per
   user. Different users can reuse keys, and multiple null keys are allowed.
-  API handling of retries remains separate work.
+  `POST /expenses` uses this index to replay retries (see EXP-6 below).
 - An additional `user_id` index supports retrieving a user's expenses,
   including expenses without an idempotency key.
 - A database trigger refreshes `updated_at` on every expense row update,
@@ -251,13 +251,43 @@ Starting the API does not apply migrations.
 `get_current_user` is a centralized authentication placeholder returning HTTP
 `401` whenever used. It does not accept unverified identity headers, configure a
 development user, or create seed data. It is not attached to public health/docs
-endpoints. Future protected routes should depend on it and scope queries by its
-verified user UUID once real authentication is implemented. No expense routes
-are included in EXP 5.
+endpoints. Protected routes depend on it and scope queries by its user UUID.
+Until real authentication is implemented, `/expenses` returns `401` outside
+tests even when an identity header is supplied.
+
+### Create an expense (EXP-6)
+
+`POST /expenses` accepts a JSON body containing a positive amount (up to two
+decimal places), one of the database's expense categories, an optional
+description, and a calendar date. A new expense returns `201 Created`. The
+optional `Idempotency-Key` header makes retries safe for that authenticated
+user: the first request creates the expense, and later requests with the same
+key return that existing expense with `200 OK`, even if the retry body differs.
+The key is scoped to the user, so separate users may reuse it. Requests without
+the header create a new expense each time.
+
+The API tests mock the database. PostgreSQL integration tests exercise expense
+insertion and replay using a disposable local database:
+
+```powershell
+$env:RUN_DATABASE_TESTS = "1"
+try {
+    .\backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -v
+} finally {
+    Remove-Item Env:\RUN_DATABASE_TESTS
+}
+```
+
+The test setup creates a uniquely named `spendwise_test_...` database, applies
+the migration, runs the checks, and drops only that test database during
+cleanup. It requires a localhost PostgreSQL account allowed to create
+databases. If interrupted forcefully, cleanup may not run; use the printed
+database name to identify the exact test database for manual cleanup.
 
 The unittest command above also runs API tests without a database connection.
 These tests cover awaited database checks, unavailable responses, public docs,
-authentication rejection, per-request session cleanup, and pool disposal.
-Database integration tests remain opt-in.
+authentication rejection, expense request validation and retry handling,
+per-request session cleanup, and pool disposal. Database integration tests
+remain opt-in.
 
 The frontend application start command will be added with its implementation.
