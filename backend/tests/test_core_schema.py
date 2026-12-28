@@ -257,6 +257,104 @@ class CoreSchemaTests(unittest.TestCase):
                 1,
             )
 
+    def test_expense_reads_filter_and_aggregate_only_the_owners_rows(self) -> None:
+        with self.engine.begin() as connection:
+            owner = self.create_user(connection)
+            other_user = self.create_user(connection)
+            rows = [
+                (owner, "12.34", "Food", "2026-12-01", "Lunch"),
+                (owner, "7.66", "Food", "2026-12-15", "Dinner"),
+                (owner, "5.50", "Travel", "2026-12-31", "Train"),
+                (owner, "100.00", "Food", "2026-11-30", "Previous month"),
+                (owner, "200.00", "Food", "2025-12-31", "Previous year"),
+                (other_user, "300.00", "Food", "2026-12-15", "Other user"),
+            ]
+            connection.execute(
+                text(
+                    "INSERT INTO expenses (user_id, amount, category, date, description) "
+                    "VALUES (:user_id, :amount, CAST(:category AS expense_category), :date, :description)"
+                ),
+                [
+                    {
+                        "user_id": user_id,
+                        "amount": Decimal(amount),
+                        "category": category,
+                        "date": date.fromisoformat(expense_date),
+                        "description": description,
+                    }
+                    for user_id, amount, category, expense_date, description in rows
+                ],
+            )
+
+        async def authenticated_user() -> UUID:
+            return owner
+
+        app = create_app()
+        app.dependency_overrides[get_current_user] = authenticated_user
+        with patch.dict(os.environ, {"DATABASE_URL": self.test_url.render_as_string(hide_password=False)}):
+            with TestClient(app, backend_options={"loop_factory": asyncio.SelectorEventLoop}) as client:
+                cases = [
+                    ("", ["Train", "Dinner", "Lunch", "Previous month", "Previous year"]),
+                    ("?year=2026", ["Train", "Dinner", "Lunch", "Previous month"]),
+                    ("?year=2026&month=12", ["Train", "Dinner", "Lunch"]),
+                    ("?start_date=2026-12-01&end_date=2026-12-15", ["Dinner", "Lunch"]),
+                    ("?year=2026&month=12&category=Food", ["Dinner", "Lunch"]),
+                ]
+                for query, descriptions in cases:
+                    with self.subTest(query=query):
+                        response = client.get("/expenses" + query)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual([row["description"] for row in response.json()], descriptions)
+
+                summary = client.get("/expenses/summary?year=2026&month=12")
+                self.assertEqual(summary.status_code, 200, summary.text)
+                self.assertEqual(summary.json()["total_spend"], "25.50")
+                self.assertCountEqual(
+                    summary.json()["category_totals"],
+                    [{"category": "Food", "total": "20.00"}, {"category": "Travel", "total": "5.50"}],
+                )
+                empty = client.get("/expenses/summary?year=2026&month=12&category=Fees")
+                self.assertEqual(empty.status_code, 200, empty.text)
+                self.assertEqual(empty.json(), {"total_spend": "0", "category_totals": []})
+
+    def test_expense_writes_persist_and_hide_missing_or_unowned_rows(self) -> None:
+        with self.engine.begin() as connection:
+            owner = self.create_user(connection)
+            other_user = self.create_user(connection)
+            expense_id = self.create_expense(connection, owner)
+            other_expense_id = self.create_expense(connection, other_user)
+
+        async def authenticated_user() -> UUID:
+            return owner
+
+        app = create_app()
+        app.dependency_overrides[get_current_user] = authenticated_user
+        payload = {"amount": "25.45", "category": "Travel", "date": "2026-12-21", "description": "Taxi"}
+        with patch.dict(os.environ, {"DATABASE_URL": self.test_url.render_as_string(hide_password=False)}):
+            with TestClient(app, backend_options={"loop_factory": asyncio.SelectorEventLoop}) as client:
+                for denied_id in (other_expense_id, uuid4()):
+                    path = f"/expenses/{denied_id}"
+                    for response in (client.put(path, json=payload), client.delete(path)):
+                        self.assertEqual(response.status_code, 404, response.text)
+                        self.assertEqual(response.json(), {"detail": "Expense not found."})
+
+                path = f"/expenses/{expense_id}"
+                updated = client.put(path, json=payload)
+                self.assertEqual(updated.status_code, 200, updated.text)
+                self.assertEqual(updated.json(), {"id": str(expense_id), **payload})
+                self.assertEqual(client.get("/expenses").json(), [updated.json()])
+
+                deleted = client.delete(path)
+                self.assertEqual(deleted.status_code, 204, deleted.text)
+                self.assertEqual(deleted.content, b"")
+                self.assertEqual(client.get("/expenses").json(), [])
+
+        with self.engine.connect() as connection:
+            untouched = connection.execute(
+                text("SELECT amount FROM expenses WHERE id = :id"), {"id": other_expense_id}
+            ).scalar_one()
+            self.assertEqual(untouched, Decimal("12.34"))
+
     def test_primary_keys_email_and_owner_rules(self) -> None:
         with self.engine.begin() as connection:
             user_id = self.create_user(connection)

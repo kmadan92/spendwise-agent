@@ -290,4 +290,21 @@ authentication rejection, expense request validation and retry handling,
 per-request session cleanup, and pool disposal. Database integration tests
 remain opt-in.
 
+### Read, update, and delete expenses (EXP-7 and EXP-8)
+
+`GET /expenses` returns only the authenticated user's expenses, newest date
+first. Optional `month` and `year` filter by calendar period (`month` requires
+`year`); `start_date` and `end_date` are inclusive, and `category` filters to
+one supported category. Filters can be combined. `GET /expenses/summary`
+accepts the same filters and returns `total_spend` plus SQL-aggregated
+`category_totals`; an empty result has a zero total and an empty category list.
+Invalid date ranges and a month without a year return `422`.
+
+`PUT /expenses/{id}` replaces the expense's amount, category, description, and
+date using the same body as `POST /expenses`. `DELETE /expenses/{id}` returns
+`204 No Content` when it removes the record. Both endpoints scope operations
+to the authenticated user and return `404` when the expense is missing or
+belongs to someone else. These protected routes return `401` until real
+authentication is implemented.
+
 The frontend application start command will be added with its implementation.

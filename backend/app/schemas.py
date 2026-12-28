@@ -30,3 +30,13 @@ class ExpenseResponse(BaseModel):
     category: ExpenseCategory
     description: str | None
     date: date
+
+
+class ExpenseCategoryTotal(BaseModel):
+    category: ExpenseCategory
+    total: Decimal
+
+
+class ExpenseSummary(BaseModel):
+    total_spend: Decimal
+    category_totals: list[ExpenseCategoryTotal]

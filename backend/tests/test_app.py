@@ -138,6 +138,144 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.session.execute.assert_not_awaited()
 
+    def test_list_expenses_applies_filters_and_user_scope(self) -> None:
+        self.authorize_test_user()
+        row = {
+            "id": UUID("00000000-0000-0000-0000-000000000002"),
+            "amount": Decimal("12.34"),
+            "category": "Food",
+            "description": "Lunch",
+            "date": date(2026, 12, 20),
+        }
+        self.session.execute.return_value.mappings.return_value.all.return_value = [row]
+
+        with self.client() as client:
+            response = client.get(
+                "/expenses?month=12&year=2026&start_date=2026-12-01"
+                "&end_date=2026-12-31&category=Food"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()), 1)
+        self.assertEqual(response.json()[0]["id"], str(row["id"]))
+        statement = str(self.session.execute.await_args.args[0])
+        parameters = self.session.execute.await_args.args[1]
+        self.assertIn("WHERE user_id = :user_id", statement)
+        self.assertIn("EXTRACT(MONTH FROM date) = :month", statement)
+        self.assertEqual(parameters["user_id"], self.test_user_id)
+        self.assertEqual(parameters["month"], 12)
+        self.assertEqual(parameters["year"], 2026)
+        self.assertEqual(parameters["category"], "Food")
+
+    def test_list_expenses_rejects_month_without_year(self) -> None:
+        self.authorize_test_user()
+        with self.client() as client:
+            response = client.get("/expenses?month=12")
+        self.assertEqual(response.status_code, 422)
+        self.session.execute.assert_not_awaited()
+
+    def test_list_expenses_rejects_reversed_date_range(self) -> None:
+        self.authorize_test_user()
+        with self.client() as client:
+            response = client.get(
+                "/expenses?start_date=2026-12-31&end_date=2026-12-01"
+            )
+        self.assertEqual(response.status_code, 422)
+        self.session.execute.assert_not_awaited()
+
+    def test_expense_summary_uses_sql_aggregates_and_user_scope(self) -> None:
+        self.authorize_test_user()
+        self.session.execute.return_value.mappings.return_value.all.return_value = [
+            {"category": "Food", "total": Decimal("30.00"), "total_spend": Decimal("30.00")}
+        ]
+
+        with self.client() as client:
+            response = client.get("/expenses/summary?month=12&year=2026")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total_spend"], "30.00")
+        self.assertEqual(
+            response.json()["category_totals"],
+            [{"category": "Food", "total": "30.00"}],
+        )
+        self.session.execute.assert_awaited_once()
+        statement, parameters = self.session.execute.await_args.args
+        self.assertIn("SUM(amount)", str(statement))
+        self.assertIn("GROUP BY category", str(statement))
+        self.assertEqual(parameters["user_id"], self.test_user_id)
+
+    def test_update_expense_updates_owned_record(self) -> None:
+        self.authorize_test_user()
+        updated = {
+            "id": UUID("00000000-0000-0000-0000-000000000002"),
+            "amount": Decimal("25.00"),
+            "category": "Travel",
+            "description": "Taxi",
+            "date": date(2026, 12, 21),
+        }
+        self.session.execute.return_value.mappings.return_value.one_or_none.return_value = updated
+
+        with self.client() as client:
+            response = client.put(
+                f"/expenses/{updated['id']}",
+                json={
+                    "amount": "25.00",
+                    "category": "Travel",
+                    "description": "Taxi",
+                    "date": "2026-12-21",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["amount"], "25.00")
+        self.assertEqual(response.json()["category"], "Travel")
+        statement = str(self.session.execute.await_args.args[0])
+        parameters = self.session.execute.await_args.args[1]
+        self.assertIn("WHERE id = :expense_id AND user_id = :user_id", statement)
+        self.assertEqual(parameters["user_id"], self.test_user_id)
+        self.session.commit.assert_awaited_once()
+
+    def test_update_expense_returns_not_found_for_missing_or_unowned_record(self) -> None:
+        self.authorize_test_user()
+        self.session.execute.return_value.mappings.return_value.one_or_none.return_value = None
+
+        with self.client() as client:
+            response = client.put(
+                "/expenses/00000000-0000-0000-0000-000000000002",
+                json={"amount": "25.00", "category": "Travel", "date": "2026-12-21"},
+            )
+
+        self.assertEqual(response.status_code, 404)
+        self.session.commit.assert_not_awaited()
+
+    def test_delete_expense_returns_no_content_for_owned_record(self) -> None:
+        self.authorize_test_user()
+        self.session.execute.return_value.scalar_one_or_none.return_value = UUID(
+            "00000000-0000-0000-0000-000000000002"
+        )
+
+        with self.client() as client:
+            response = client.delete("/expenses/00000000-0000-0000-0000-000000000002")
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.content, b"")
+        statement = str(self.session.execute.await_args.args[0])
+        self.assertIn("user_id = :user_id", statement)
+        self.assertEqual(
+            self.session.execute.await_args.args[1]["user_id"], self.test_user_id
+        )
+        self.session.commit.assert_awaited_once()
+
+    def test_delete_expense_returns_not_found_for_missing_or_unowned_record(self) -> None:
+        self.authorize_test_user()
+        self.session.execute.return_value.scalar_one_or_none.return_value = None
+
+        with self.client() as client:
+            response = client.delete("/expenses/00000000-0000-0000-0000-000000000002")
+
+        self.assertEqual(response.status_code, 404)
+        self.session.commit.assert_not_awaited()
+
     def test_health_awaits_database_without_authentication(self) -> None:
         with self.client() as client:
             response = client.get("/health")
